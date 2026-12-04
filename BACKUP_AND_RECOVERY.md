@@ -41,7 +41,7 @@ From the backup directory, inspect the dump and then import it as the new owner.
 
 ```powershell
 imp.exe 'retail_app@//localhost:1521/XE' FILE=oracle/retail_app.dmp SHOW=Y FULL=Y
-imp.exe 'retail_app@//localhost:1521/XE' FILE=oracle/retail_app.dmp FROMUSER=RETAIL_APP TOUSER=RETAIL_APP ROWS=Y INDEXES=Y CONSTRAINTS=Y GRANTS=N IGNORE=N LOG=restore-retail-app.log
+imp.exe 'retail_app@//localhost:1521/XE' FILE=oracle/retail_app.dmp FULL=Y ROWS=Y INDEXES=Y CONSTRAINTS=Y GRANTS=N IGNORE=N LOG=restore-retail-app.log
 ```
 
 Check the import log and compare table row counts with the export log. From the recovered project root, connect as `RETAIL_APP` and run `@database/10_verify_data.sql`. Use the schema dump for restoration of existing data.
