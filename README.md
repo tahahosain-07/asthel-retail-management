@@ -83,7 +83,11 @@ Confirm the health response reports Oracle 10.2 and either `jdbc-thin` or `thick
 
 ## Data Explorer
 
-Data Explorer is intended for the local workstation. Keep FastAPI bound to loopback and do not publish the explorer routes through an external reverse proxy. The SQL editor accepts a single read-only Oracle query, including joins, aggregates, subqueries and WITH clauses. It can read the retail tables and views listed in Schema Explorer, plus Oracle's DUAL helper table. Results are limited to 500 rows and the editor can export the displayed result as CSV. Recent SQL statements are stored in the current browser.
+Data Explorer is intended for the local workstation. Keep FastAPI bound to loopback and do not publish the explorer routes through an external reverse proxy. The editor supports joins, aggregates, subqueries and WITH clauses. Run Query executes a single statement, Run Selected executes the highlighted statement, and Run All executes up to eight semicolon-separated statements in order. Each statement is validated separately, and an error appears in its own result tab. Results show row count and elapsed time, with CSV export for the active tab and a limit of 500 rows per statement.
+
+Schema Explorer lists the approved tables, views, and metadata names. The editor suggests table and column names as you type. Use Ctrl + Space to request suggestions and Tab or Enter to accept one. Named saved queries and recent statements are stored in the current browser. Clear History removes recent statements without removing saved queries.
+
+The following Oracle 10g metadata names expose approved RETAIL_APP catalog columns: `TAB`, `TABS`, `USER_TABLES`, `USER_VIEWS`, `USER_CONSTRAINTS`, `USER_TRIGGERS`, `USER_SEQUENCES`, `USER_INDEXES`, and `USER_TAB_COLUMNS`. The sequence mapping reads a fixed catalog projection using the existing application connection because the reader cannot see the owner's sequences. All editor SQL runs under RETAIL_READER. Sequence access and arbitrary dictionary queries are blocked.
 
 From the repository root, open SQL*Plus and connect as a database administrator. SQL*Plus prompts for the SYS password.
 

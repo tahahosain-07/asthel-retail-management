@@ -8,20 +8,17 @@ from time import perf_counter
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlglot import ErrorLevel, exp, parse
+from sqlglot import ErrorLevel, exp, parse, parse_one
 from sqlglot.dialects.oracle import Oracle
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import TokenType
 
 from ..config import CORS_ORIGINS, explorer_credentials
 from ..jdbc import JdbcConnection, JdbcError, bundled_jar
+from .explorer_metadata import METADATA_COLUMNS, OBJECTS, OWNER, metadata_sql
 
-OWNER = "RETAIL_APP"
 ACCOUNT = "RETAIL_READER"
-OBJECTS = frozenset("""
-    CATEGORIES CUSTOMERS DISCOUNTS EMPLOYEES PRODUCTS RETURNS RETURN_LOG SALES SALE_ITEMS STOCK
-    VW_DISCOUNTED_PRODUCTS VW_EMPLOYEE_SALES VW_RETURN_DETAILS VW_SALE_TOTALS
-""".split())
 FUNCTIONS = frozenset("""
     ABS AVG CASE CAST CEIL COALESCE CONCAT COUNT CURRENT_DATE CURRENT_TIMESTAMP DENSE_RANK
     EXTRACT FLOOR INITCAP LENGTH LOWER LTRIM MAX MIN MOD NULLIF NVL NVL2 POWER
@@ -30,6 +27,7 @@ FUNCTIONS = frozenset("""
     ADD_MONTHS LAST_DAY MONTHS_BETWEEN GREATEST LEAST DECODE DECODE_CASE DATE_TRUNC
 """.split())
 ROW_LIMIT = 500
+BATCH_LIMIT = 8
 slots = BoundedSemaphore(2)
 
 
@@ -60,7 +58,7 @@ class Oracle10gGenerator(Oracle.Generator):
         return operator.replace("EXCEPT", "MINUS", 1) if isinstance(expression, exp.Except) else operator
 
 
-def checked_sql(sql: str) -> str:
+def checked_sql(sql: str) -> tuple[exp.Expression, list[exp.Table]]:
     try:
         statements = [statement for statement in parse(sql.strip(), read="oracle")
                       if statement is not None and not isinstance(statement, exp.Semicolon)]
@@ -68,6 +66,7 @@ def checked_sql(sql: str) -> str:
             raise ValueError("Enter a single SELECT statement, optionally with a WITH clause.")
         query = statements[0]
         tables = {id(table): table for table in query.find_all(exp.Table)}
+        metadata_tables = []
         cte_refs = set()
         for scope in traverse_scope(query):
             for node, source in scope.selected_sources.values():
@@ -82,11 +81,16 @@ def checked_sql(sql: str) -> str:
                 table.set("db", exp.to_identifier("SYS"))
                 continue
             if (not isinstance(table.this, exp.Identifier) or table.catalog
-                    or (table.db and table.db.upper() != OWNER) or table.name.upper() not in OBJECTS):
-                raise ValueError("Queries may read only the retail tables and views in Schema Explorer.")
+                    or (table.db and table.db.upper() != OWNER)
+                    or (table.db and table.args["db"].quoted and table.db != OWNER)
+                    or table.name.upper() not in OBJECTS | METADATA_COLUMNS.keys()):
+                raise ValueError("Queries may read only the approved retail objects and Explorer metadata.")
             if table.this.quoted and table.name != table.name.upper():
                 raise ValueError("Use the Oracle object names as shown in Schema Explorer.")
-            table.set("db", exp.to_identifier(OWNER))
+            if table.name.upper() in METADATA_COLUMNS:
+                metadata_tables.append(table)
+            else:
+                table.set("db", exp.to_identifier(OWNER))
         for node in query.walk():
             if isinstance(node, (exp.DML, exp.DDL, exp.Into, exp.Lock, exp.Hint, exp.Parameter, exp.Placeholder, exp.Dot)):
                 raise ValueError("Only read-only SELECT queries without hints or parameters are allowed.")
@@ -98,10 +102,26 @@ def checked_sql(sql: str) -> str:
                 name = node.name if isinstance(node, exp.Anonymous) else node.sql_name()
                 if name.upper() not in FUNCTIONS or isinstance(node.parent, exp.Dot):
                     raise ValueError(f"The function {name} is not available in Data Explorer.")
-        return Oracle10gGenerator(dialect=Oracle(), comments=False, unsupported_level=ErrorLevel.RAISE).generate(query)
+        return query, metadata_tables
     except RecursionError as exc:
         raise HTTPException(400, "The SQL statement is nested too deeply.") from exc
     except (SqlglotError, ValueError) as exc:
+        raise HTTPException(400, f"SQL validation failed. {exc}") from exc
+
+
+def render_sql(query: exp.Expression, metadata_tables: list[exp.Table]) -> str:
+    sources = {}
+    try:
+        for table in metadata_tables:
+            name = table.name.upper()
+            if name not in sources:
+                sources[name] = parse_one(metadata_sql(name), read="oracle")
+            alias = table.args.get("alias") or exp.TableAlias(this=table.this.copy())
+            table.replace(exp.Subquery(this=sources[name].copy(), alias=alias.copy()))
+        return Oracle10gGenerator(dialect=Oracle(), comments=False, unsupported_level=ErrorLevel.RAISE).generate(query)
+    except RecursionError as exc:
+        raise HTTPException(400, "The SQL statement is nested too deeply.") from exc
+    except SqlglotError as exc:
         raise HTTPException(400, f"SQL validation failed. {exc}") from exc
 
 
@@ -165,13 +185,14 @@ def schema():
         missing = OBJECTS - objects.keys()
         if missing:
             raise HTTPException(503, f"{ACCOUNT} cannot see all approved retail objects: {', '.join(sorted(missing))}.")
-    return {"owner": OWNER, "objects": list(objects.values())}
+    return {"owner": OWNER, "objects": list(objects.values()), "metadata": METADATA_COLUMNS}
 
 
 @router.post("/query")
 def query(body: QueryInput):
-    sql = checked_sql(body.sql)
+    statement, metadata_tables = checked_sql(body.sql)
     with explorer_cursor() as cursor:
+        sql = render_sql(statement, metadata_tables)
         start = perf_counter()
         cursor.select(sql, ROW_LIMIT + 1)
         elapsed = round((perf_counter() - start) * 1000)
@@ -185,3 +206,35 @@ def query(body: QueryInput):
         "count": min(len(rows), ROW_LIMIT),
         "truncated": len(rows) > ROW_LIMIT,
     }
+
+
+@router.post("/batch")
+def batch(body: QueryInput):
+    try:
+        tokens = Oracle().tokenize(body.sql)
+    except SqlglotError as exc:
+        raise HTTPException(400, f"Could not split SQL statements. {exc}") from exc
+    statements = []
+    start = 0
+    has_sql = False
+    for token in tokens:
+        if token.token_type is TokenType.SEMICOLON:
+            if has_sql:
+                statements.append(body.sql[start:token.start].strip())
+            start = token.end + 1
+            has_sql = False
+        else:
+            has_sql = True
+    if has_sql:
+        statements.append(body.sql[start:].strip())
+    if not 1 <= len(statements) <= BATCH_LIMIT:
+        raise HTTPException(400, f"Enter between 1 and {BATCH_LIMIT} semicolon-separated statements.")
+    results = []
+    for statement in statements:
+        try:
+            result = query(QueryInput(sql=statement))
+        except HTTPException as exc:
+            results.append({"sql": statement, "error": exc.detail})
+        else:
+            results.append({"sql": statement, "result": result})
+    return {"results": results}
